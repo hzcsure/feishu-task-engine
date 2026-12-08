@@ -40,6 +40,17 @@ SCRIPT_DIR = Path(__file__).parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import feishu_send as fs
 
+# 引入 feishu_ws 长连接接入层（可选；未安装 lark-oapi 时降级到轮询模式）
+try:
+    import feishu_ws as fws
+    _HAS_WS = True
+except ImportError:
+    fws = None
+    _HAS_WS = False
+
+# 引入报文驱动接口层（JSON 事件报文 → 任务类型路由 + 字段映射）
+import message_driver as md
+
 # ============ 文件路径 ============
 TASK_CONFIG_FILE = SCRIPT_DIR / "task_configs.json"
 TASKS_FILE = SCRIPT_DIR / "tasks.json"
@@ -629,6 +640,40 @@ def scheduler_loop(data_lock, task_queue):
         time.sleep(SCHEDULER_POLL_INTERVAL)
 
 
+def task_consumer_loop(task_queue):
+    """独立线程：从任务队列取到期任务并在子线程中执行。
+
+    原来这段逻辑在主循环里（每次轮询后消费 task_queue），事件驱动模式下
+    主循环被长连接回调占据，故提取为独立线程持续消费队列。
+    """
+    while True:
+        try:
+            executed = []
+            while not task_queue.empty():
+                try:
+                    task_id, task = task_queue.get_nowait()
+                    # 检查任务是否还是 pending 状态（可能被取消）
+                    current_data = load_tasks()
+                    if task_id in current_data.get("tasks", {}):
+                        if current_data["tasks"][task_id]["status"] == "pending":
+                            executed.append((task_id, task))
+                except Empty:
+                    break
+
+            # 在单独线程中执行任务（避免阻塞消费循环）
+            for task_id, task in executed:
+                t = threading.Thread(
+                    target=execute_task,
+                    args=(task_id, task),
+                    daemon=True
+                )
+                t.start()
+        except Exception as e:
+            print(f"  [任务消费循环异常] {e}")
+
+        time.sleep(1)  # 消费线程低频率轮询队列，避免空转
+
+
 # ================================
 # 消息处理
 # ================================
@@ -647,6 +692,31 @@ def handle_message(msg, user_states, task_types, chat_id, self_sender_id=None):
     # 完整打印消息内容（多行内容压缩为单行预览，避免日志被换行打断）
     preview = " ".join(text.split())
     print(f"  [消息] {sender_label}: {preview}")
+
+    # --- 报文直接驱动（优先于会话状态，不依赖登记表单）---
+    is_evt, payload = md.is_event_message(text)
+    if is_evt:
+        task_ident, fields = md.drive(payload)
+        if task_ident and fields:
+            task_type = find_task_type(task_types, task_ident)
+            if not task_type:
+                print(f"  [报文] 路由到未知任务类型: {task_ident}", flush=True)
+            else:
+                task_id, task = create_task(task_type, fields, chat_id, sender_label)
+                fs.send_text(chat_id, (
+                    f"📨 报文已驱动任务\n"
+                    f"  任务ID: {task_id}\n"
+                    f"  类型: {task_type['名称']}\n"
+                    f"  视频: {fields.get('title', '')}\n"
+                    f"  执行: {task.get('execute_at', '立即')}"
+                ))
+                print(f"  [报文驱动] {task_id} ({task_ident})", flush=True)
+                return {"action": "message_driven", "task_id": task_id}
+        else:
+            # 合法报文但路由不命中（如 playlistName 非 share）→ 静默忽略
+            print(f"  [报文] 未命中路由规则，忽略: event={payload.get('event')} "
+                  f"playlistName={payload.get('playlistName')}", flush=True)
+        return None
 
     # 获取当前用户状态
     state_info = user_states.get(chat_id, {"state": "idle", "context": {}})
@@ -970,6 +1040,50 @@ def handle_message(msg, user_states, task_types, chat_id, self_sender_id=None):
 # ================================
 # 引擎主循环
 # ================================
+def _run_poll_loop(chat_id, identity, user_states, task_types, self_sender_id, known_msg_ids):
+    """兜底轮询模式：长连接不可用时，退回原有的 3 秒轮询 list_messages。
+
+    行为与原主循环完全一致（含 startup_done 跳过历史消息的逻辑）。
+    """
+    poll_interval = 3
+    startup_done = False
+    while True:
+        try:
+            ok, data = fs.list_messages(chat_id, identity, page_size=10, order="desc")
+            if ok:
+                messages = data.get("data", {}).get("messages", [])
+
+                if not startup_done:
+                    for msg in messages:
+                        known_msg_ids.add(msg.get("message_id", ""))
+                    startup_done = True
+                    continue
+
+                new_msgs = []
+                for msg in messages:
+                    msg_id = msg.get("message_id", "")
+                    if msg_id not in known_msg_ids:
+                        known_msg_ids.add(msg_id)
+                        new_msgs.append(msg)
+
+                if new_msgs:
+                    new_msgs.sort(key=lambda m: m.get("create_time", ""))
+                    for msg in new_msgs:
+                        try:
+                            handle_message(msg, user_states, task_types, chat_id, self_sender_id)
+                        except Exception as e:
+                            print(f"  [处理消息异常] {e}")
+
+        except KeyboardInterrupt:
+            print("\n引擎停止")
+            fs.send_text(chat_id, "🛑 飞书任务引擎已停止")
+            break
+        except Exception as e:
+            print(f"  [主循环异常] {e}")
+
+        time.sleep(poll_interval)
+
+
 def run_engine(chat_id, task_types, identity="bot"):
     """任务引擎主循环"""
     print("=" * 50, flush=True)
@@ -992,7 +1106,6 @@ def run_engine(chat_id, task_types, identity="bot"):
 
     # 消息去重：启动时不加载历史消息，只处理启动后的新消息
     known_msg_ids = set()
-    startup_done = False  # 标记：首次轮询已跳过历史消息
 
     # 任务执行队列
     task_queue = Queue()
@@ -1040,86 +1153,67 @@ def run_engine(chat_id, task_types, identity="bot"):
     print(flush=True)
 
     # 确定「引擎自己」的 sender_id（fushu_CLI 的 app_id），用于精确过滤自身消息。
-    # 启动通知是以 bot 身份发的，其 sender_id 就是引擎自己的 app_id；
-    # 用这个 id 过滤，而不是把所有 app 消息（含 web_man）一刀切忽略。
-    self_sender_id = None
-    try:
-        ok, data = fs.list_messages(chat_id, identity, page_size=10, order="desc")
-        if ok:
-            for msg in data.get("data", {}).get("messages", []):
-                sender = msg.get("sender") or {}
-                if sender.get("sender_type") == "app" and "启动" in fs.extract_display_text(msg):
-                    self_sender_id = sender.get("id", "")
-                    break
-        if self_sender_id:
-            print(f"  引擎自身 sender_id: {self_sender_id}", flush=True)
-        else:
-            print("  [警告] 未能确定引擎自身 sender_id，将退回按 BOT 过滤", flush=True)
-    except Exception as e:
-        print(f"  [警告] 确定自身 sender_id 失败: {e}", flush=True)
+    # 长连接模式下，引擎自己发的消息也会被推回，需按 app_id 精确过滤，
+    # 而不是把所有 app 消息（含 web_man）一刀切忽略。
+    self_sender_id = os.environ.get("Fs_App_ID", "").strip() or None
+    if self_sender_id:
+        print(f"  引擎自身 sender_id (App ID): {self_sender_id}", flush=True)
+    else:
+        print("  [警告] 未设置 Fs_App_ID 环境变量，无法精确过滤自身消息", flush=True)
     print(flush=True)
 
-    # 主循环
-    poll_interval = 3
-    while True:
+    # 主循环（事件驱动模式）：
+    # 消息接收由 feishu_ws 长连接事件回调驱动，不再轮询 list_messages。
+    # 任务执行由独立的 task_consumer_loop 线程消费队列，与消息接收解耦。
+
+    # 启动任务消费线程（承接原主循环中「消费 task_queue 执行任务」的职责）
+    consumer_thread = threading.Thread(
+        target=task_consumer_loop,
+        args=(task_queue,),
+        daemon=True
+    )
+    consumer_thread.start()
+
+    # 消息去重：长连接事件可能重复推送（至少一次投递语义），用 message_id 去重
+    known_msg_ids = set()
+
+    def on_ws_message(msg):
+        """长连接事件回调：把接收到的消息交给 handle_message 处理。"""
+        msg_id = msg.get("message_id", "")
+        chat_id_evt = msg.get("chat_id", "")
+
+        # 只处理目标群聊的消息（避免其他群的干扰）
+        if chat_id_evt and chat_id_evt != chat_id:
+            return
+
+        # 去重：message_id 已处理过则跳过
+        if msg_id and msg_id in known_msg_ids:
+            return
+        if msg_id:
+            known_msg_ids.add(msg_id)
+
+        # 交给原有 handle_message 处理（签名、异常处理行为均不变）
         try:
-            # 1. 轮询新消息
-            ok, data = fs.list_messages(chat_id, identity, page_size=10, order="desc")
-            if ok:
-                messages = data.get("data", {}).get("messages", [])
-
-                if not startup_done:
-                    # 首次轮询：把所有消息ID记作已读，不处理任何历史消息
-                    for msg in messages:
-                        known_msg_ids.add(msg.get("message_id", ""))
-                    startup_done = True
-                    continue
-
-                new_msgs = []
-                for msg in messages:
-                    msg_id = msg.get("message_id", "")
-                    if msg_id not in known_msg_ids:
-                        known_msg_ids.add(msg_id)
-                        new_msgs.append(msg)
-
-                if new_msgs:
-                    new_msgs.sort(key=lambda m: m.get("create_time", ""))
-                    for msg in new_msgs:
-                        try:
-                            handle_message(msg, user_states, task_types, chat_id, self_sender_id)
-                        except Exception as e:
-                            print(f"  [处理消息异常] {e}")
-
-            # 2. 执行待执行任务
-            executed = []
-            while not task_queue.empty():
-                try:
-                    task_id, task = task_queue.get_nowait()
-                    # 检查任务是否还是 pending 状态（可能被取消）
-                    current_data = load_tasks()
-                    if task_id in current_data.get("tasks", {}):
-                        if current_data["tasks"][task_id]["status"] == "pending":
-                            executed.append((task_id, task))
-                except Empty:
-                    break
-
-            # 在单独线程中执行任务（避免阻塞主循环）
-            for task_id, task in executed:
-                t = threading.Thread(
-                    target=execute_task,
-                    args=(task_id, task),
-                    daemon=True
-                )
-                t.start()
-
-        except KeyboardInterrupt:
-            print("\n引擎停止")
-            fs.send_text(chat_id, "🛑 飞书任务引擎已停止")
-            break
+            handle_message(msg, user_states, task_types, chat_id, self_sender_id)
         except Exception as e:
-            print(f"  [主循环异常] {e}")
+            print(f"  [处理消息异常] {e}")
 
-        time.sleep(poll_interval)
+    if _HAS_WS:
+        print("  使用长连接（事件驱动）模式接收消息...", flush=True)
+        try:
+            ws_client = fws.FeishuWSClient(on_message=on_ws_message)
+            ws_client.start()  # 阻塞，直到进程结束
+        except KeyboardInterrupt:
+            print("\n引擎停止", flush=True)
+            fs.send_text(chat_id, "🛑 飞书任务引擎已停止")
+        except Exception as e:
+            print(f"  [长连接启动失败，回退轮询模式] {e}", flush=True)
+            _run_poll_loop(chat_id, identity, user_states, task_types,
+                           self_sender_id, known_msg_ids)
+    else:
+        print("  [警告] 未安装 lark-oapi，回退轮询模式", flush=True)
+        _run_poll_loop(chat_id, identity, user_states, task_types,
+                       self_sender_id, known_msg_ids)
 
 
 # ================================
